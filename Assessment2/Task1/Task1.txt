@@ -1,0 +1,76 @@
+1. ONE-PAGE HYPOTHESIS TREE
+
+                                      [Payment Business Performance Escalation]
+                                                         |
+  +--------------------+--------------------+------------+------------+--------------------+--------------------+
+  |                    |                    |                         |                    |                    |
+[1. Platform & Ops]  [2. Channel & Type]  [3. Merchant & Partner]   [4. Risk & Fraud]    [5. Customer & KYC]  [6. Data & Integrity]
+  |                    |                    |                         |                    |                    |
+  +-- H1 (Hypothesis)  +-- H3 (Hypothesis)  +-- H5 (Hypothesis)       +-- H7 (Fact)        +-- H9 (Hypothesis)  +-- H11 (Hypothesis)
+  +-- H2 (Fact)        +-- H4 (Hypothesis)  +-- H6 (Hypothesis)       +-- H8 (Hypothesis)  +-- H10 (Fact)       +-- H12 (Fact)
+
+
+2. MECE INVESTIGATION MATRIX (12 HYPOTHESES)
+
+
+H1: Platform & Ops | API Microservice Latency Spike
+- Label: HYPOTHESIS
+- Description & Driver: An API latency spike in June caused client/gateway timeouts, driving payment failures.
+- Required Evidence / Validation Criteria: Distribution of PROCESSING_TIME_MS by hour; correlation between elevated P95 latency (>3000 ms) and GATEWAY_TIMEOUT status.
+
+H2: Platform & Ops | Processing Time Anomalies
+- Label: FACT
+- Description & Driver: 250 processing-time anomalies (>30s) distort average latency reporting.
+- Required Evidence / Validation Criteria: Identify records where PROCESSING_TIME_MS > 30000; compare raw AVG() vs. trimmed/median latency.
+
+H3: Channel & Type | Channel Degradation (Mobile vs. Web)
+- Label: HYPOTHESIS
+- Description & Driver: Success rate drop is concentrated in the Mobile API gateway, while Web remains stable.
+- Required Evidence / Validation Criteria: Segment SUCCESS_RATE by CHANNEL_TYPE pre- vs. post-May 1st.
+
+H4: Channel & Type | Payment Method Failure (UPI/Cards)
+- Label: HYPOTHESIS
+- Description & Driver: Deterioration is driven by specific payment rails experiencing upstream bank partner outages.
+- Required Evidence / Validation Criteria: Failure rate breakdown by PAYMENT_TYPE (e.g., UPI, Credit Card, Debit Card, NetBanking).
+
+H5: Merchant & Partner | High-Risk Merchant Onboarding
+- Label: HYPOTHESIS
+- Description & Driver: Recent onboarding of high-risk merchants drove higher transaction rejection and chargeback volumes.
+- Required Evidence / Validation Criteria: Transaction failure and chargeback rates segmented by MERCHANT_ID and MERCHANT_RISK_SNAPSHOT.
+
+H6: Merchant & Partner | Unmapped Merchant Data Errors
+- Label: FACT
+- Description & Driver: 100 transactions have missing MERCHANT_ID values, corrupting merchant-level metrics.
+- Required Evidence / Validation Criteria: Count of records with MERCHANT_ID IS NULL and their status distribution in PAYMENT_TRANSACTION.
+
+H7: Risk & Fraud | Risk Engine Score Out-of-Bounds
+- Label: FACT
+- Description & Driver: 25 TRANSACTION_RISK_SCORE and 25 IP_RISK_SCORE values lie outside [0,1].
+- Required Evidence / Validation Criteria: Filter query identifying RISK_SCORE < 0 OR RISK_SCORE > 1; audit risk engine scoring logs.
+
+H8: Risk & Fraud | False-Positive Fraud Spikes
+- Label: HYPOTHESIS
+- Description & Driver: Overly aggressive fraud alert rules triggered false positives, declining valid transactions.
+- Required Evidence / Validation Criteria: Correlation between FRAUD_ALERT generation rate and transaction decline rates.
+
+H9: Customer & KYC | Point-In-Time KYC Status Rejections
+- Label: HYPOTHESIS
+- Description & Driver: Expired or updated KYC states caused sudden transaction declines for high-risk customer segments.
+- Required Evidence / Validation Criteria: Join PAYMENT_TRANSACTION to CUSTOMER_KYC via point-in-time dates; evaluate failure rate by RISK_LEVEL.
+
+H10: Data & Integrity | Late-Arriving Events Ingestion Delay
+- Label: FACT
+- Description & Driver: 120 payment events have multi-day ingestion delays (INGESTED_AT >> EVENT_TIME).
+- Required Evidence / Validation Criteria: Measure DATEDIFF('hour', EVENT_TIME, INGESTED_AT); compare historical vs. real-time KPI windows.
+
+H11: Data & Integrity | 1:N Fan-Out Metric Inflation
+- Label: HYPOTHESIS
+- Description & Driver: Direct joins to 1:N downstream tables (PAYMENT_EVENT, SETTLEMENT, CHARGEBACK) duplicate amounts and transaction counts.
+- Required Evidence / Validation Criteria: Compare COUNT(*) and SUM(AMOUNT) from a naive join vs. a pre-aggregated transaction grain query.
+
+H12: Data & Integrity | Invalid Financial Amounts
+- Label: FACT
+- Description & Driver: 60 transactions have zero or negative AMOUNT values, distorting payment volume figures.
+- Required Evidence / Validation Criteria: Filter query identifying AMOUNT <= 0; measure financial impact on total reported INR volume.
+
+================================================================================

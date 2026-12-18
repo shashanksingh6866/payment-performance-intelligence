@@ -1,0 +1,63 @@
+USE DATABASE MILESTONE2;
+USE SCHEMA PUBLIC;
+
+WITH DAILY_FX AS (
+    -- Reference FX Lookup Table (Base currency INR = 1.0)
+    SELECT 
+        RATE_DATE,
+        FROM_CURRENCY,
+        TO_CURRENCY,
+        RATE
+    FROM FX_RATE
+    WHERE TO_CURRENCY = 'INR'
+),
+
+TRANSACTION_BASE AS (
+    -- Base Transaction Grain (Strictly 1 row per TRANSACTION_ID)
+    -- Joining FX_RATE at 1:1 on Date and Currency
+    SELECT 
+        t.TRANSACTION_ID,
+        DATE_TRUNC('month', t.TRANSACTION_DATE) AS TRANSACTION_MONTH,
+        CAST(t.TRANSACTION_DATE AS DATE) AS TRANSACTION_DATE,
+        t.CHANNEL,
+        t.PAYMENT_TYPE,
+        t.STATUS,
+        t.AMOUNT,
+        t.CURRENCY,
+        t.PROCESSING_TIME_SEC,
+        -- Apply Daily FX Rate for non-INR currencies; default 1.0 for INR
+        CASE 
+            WHEN t.CURRENCY = 'INR' THEN t.AMOUNT
+            ELSE t.AMOUNT * COALESCE(fx.RATE, 1.0)
+        END AS AMOUNT_INR
+    FROM PAYMENT_TRANSACTION t
+    LEFT JOIN DAILY_FX fx
+        ON CAST(t.TRANSACTION_DATE AS DATE) = fx.RATE_DATE
+       AND t.CURRENCY = fx.FROM_CURRENCY
+)
+
+SELECT 
+    TO_VARCHAR(TRANSACTION_MONTH, 'YYYY-MM') AS MONTH_YEAR,
+    CHANNEL,
+    
+    -- 1. Transactions
+    COUNT(TRANSACTION_ID) AS TOTAL_TRANSACTIONS,
+    
+    -- 2. Payment Value in INR Equivalent
+    ROUND(SUM(AMOUNT_INR), 2) AS TOTAL_PAYMENT_VALUE_INR,
+    
+    -- 3. Success Rate
+    ROUND(COUNT(CASE WHEN STATUS = 'SUCCESS' THEN 1 END) * 100.0 / COUNT(TRANSACTION_ID), 2) AS SUCCESS_RATE_PCT,
+    
+    -- 4. Failure Rate
+    ROUND(COUNT(CASE WHEN STATUS = 'FAILED' THEN 1 END) * 100.0 / COUNT(TRANSACTION_ID), 2) AS FAILURE_RATE_PCT,
+    
+    -- 5. Average Processing Time
+    ROUND(AVG(PROCESSING_TIME_SEC), 3) AS AVG_PROCESSING_TIME_SEC,
+    
+    -- 6. P95 Processing Time
+    ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY PROCESSING_TIME_SEC), 3) AS P95_PROCESSING_TIME_SEC
+
+FROM TRANSACTION_BASE
+GROUP BY 1, 2
+ORDER BY 1 ASC, 2 ASC;

@@ -1,0 +1,125 @@
+-- ================================================================================
+-- TASK 9 — MEDALLION PIPELINE ARCHITECTURE & LAYER CONTRACTS
+-- ================================================================================
+
+-- 1. END-TO-END DAG & DEPENDENCY TOPOLOGY
+-- --------------------------------------------------------------------------------
+-- +-----------------------------------------------------------------------------------+
+-- |                                 SOURCE LAYER                                      |
+-- |   Kafka Streams / OLTP DB Replicas / Partner Files (S3 / Blob Storage)            |
+-- +-----------------------------------------------------------------------------------+
+--                                           |
+--                                           v  [Ingestion / Snowpipe Streaming]
+-- +-----------------------------------------------------------------------------------+
+-- |                                 BRONZE LAYER                                      |
+-- |   RAW_PAYMENT_TRANSACTION  |  RAW_PAYMENT_EVENT  |  RAW_SETTLEMENT  |  RAW_CB      |
+-- |   Format: Parquet/JSON/Variant | Grain: Source Message | Storage: Append-Only     |
+-- +-----------------------------------------------------------------------------------+
+--                                           |
+--                                           v  [Dynamic Watermark & DQ Gate Filters]
+-- +-----------------------------------------------------------------------------------+
+-- |                                 SILVER LAYER                                      |
+-- |   SILVER_PAYMENT_TRANSACTION | SILVER_PAYMENT_EVENT | SILVER_SETTLEMENT | SILVER_CB|
+-- |   Format: Iceberg / Native   | Grain: Verified Entity | Schema: Standardized       |
+-- +-----------------------------------------------------------------------------------+
+--                                           |
+--                                           v  [Point-in-Time Joins & Pre-Aggregations]
+-- +-----------------------------------------------------------------------------------+
+-- |                                  GOLD LAYER                                       |
+-- |   VIEW_KPI_DAILY_PAYMENT_PERFORMANCE  |  VIEW_TRANSACTION_POINT_IN_TIME_RISK    |
+-- |   Format: Materialized / Views        | Grain: Business KPI / Point-in-Time Audit|
+-- +-----------------------------------------------------------------------------------+
+
+
+-- 2. TRANSITION CONTRACTS & OPERATIONAL SPECIFICATIONS
+-- --------------------------------------------------------------------------------
+
+-- --------------------------------------------------------------------------------
+-- TRANSITION 1: SOURCE -> BRONZE LAYER (RAW INGESTION)
+-- --------------------------------------------------------------------------------
+-- - Input Schema:      OLTP Change-Data Streams (Kafka) & Batch Files (S3 Landing Bucket)
+-- - Output Schema:     BRONZE_PAYMENT_TRANSACTION, BRONZE_PAYMENT_EVENT, BRONZE_SETTLEMENT, BRONZE_CHARGEBACK
+-- - Transformation:    Zero business transformation; raw payload ingestion with ingested timestamp (INGESTED_AT = CURRENT_TIMESTAMP()) and file origin metadata.
+-- - DQ Gate:           Schema-on-write structural validation (JSON schema validation). Malformed or corrupt records routed to BRONZE_DEAD_LETTER_QUEUE.
+-- - Idempotency:       Ingestion deduplication based on (FILE_NAME, FILE_ROW_NUMBER) or Kafka (TOPIC, PARTITION, OFFSET) tracking in Snowflake COPY / Snowpipe metadata.
+-- - Incremental/CDC:   Real-time Snowpipe Streaming / CDC micro-batches via Kafka Connect.
+-- - Partition / Format: Partitioned by INGESTION_DATE (YYYY/MM/DD). Format: Snappy-Compressed Parquet / VARIANT JSON.
+-- - Retry Behavior:    Automatic 3-stage exponential backoff retry on transient storage network timeouts (10s, 30s, 90s).
+-- - SLA / Latency:     Near Real-Time: P95 Ingestion Lag < 5 minutes from source emission.
+-- - Monitoring:        CloudWatch / Datadog alert if Snowpipe queue length exceeds 1,000 files or raw ingestion rate drops below 20% of baseline moving average.
+
+
+-- --------------------------------------------------------------------------------
+-- TRANSITION 2: BRONZE -> SILVER LAYER (CLEANSING & STANDARDIZATION)
+-- --------------------------------------------------------------------------------
+-- - Input Schema:      BRONZE_* raw tables
+-- - Output Schema:     SILVER_PAYMENT_TRANSACTION, SILVER_PAYMENT_EVENT, SILVER_SETTLEMENT, SILVER_CHARGEBACK
+-- - Transformation:    Data typing (TIMESTAMP_NTZ, NUMBER(18,2)), currency normalization, sanitization of out-of-bounds risk scores ([0,1] boundaries), and dynamic watermark lag flag generation (IS_LATE_ARRIVING).
+-- - DQ Gate:           Quarantine Execution Engine: Quarantines null merchant IDs and non-positive transaction amounts (AMOUNT <= 0) into QUARANTINE_PAYMENT_TRANSACTION.
+-- - Idempotency:       MERGE INTO target table on primary business key (e.g., TRANSACTION_ID, EVENT_ID).
+-- - Incremental/CDC:   Sliding 7-Day Watermark Lookback: Ingests Bronze records where INGESTED_AT >= DATEADD('hour', -168, LAST_PROCESSED_TIME).
+-- - Partition / Format: Clustered / Partitioned on CAST(TRANSACTION_DATE AS DATE) and CHANNEL_TYPE. Native Snowflake Columnar Storage.
+-- - Retry Behavior:    Task pipeline retries up to 3 times before triggering an Airflow / Snowflake Task failure state.
+-- - SLA / Latency:     Hourly Batch Execution: Processing completion within 15 minutes of trigger.
+-- - Monitoring:        Alert triggered if quarantine rate exceeds 1.0% of batch volume or if primary key collision is detected during MERGE.
+
+
+-- --------------------------------------------------------------------------------
+-- TRANSITION 3: SILVER -> GOLD LAYER (BUSINESS KPIS & POINT-IN-TIME RISK)
+-- --------------------------------------------------------------------------------
+-- - Input Schema:      SILVER_* tables, CUSTOMER_KYC (SCD2), MERCHANT_RISK_SNAPSHOT (Monthly)
+-- - Output Schema:     VIEW_KPI_DAILY_PAYMENT_PERFORMANCE, VIEW_TRANSACTION_POINT_IN_TIME_RISK
+-- - Transformation:    Pre-aggregated 1:N isolation joins (settlement & chargeback subqueries), point-in-time effective date range matching (EFFECTIVE_FROM <= TXN_DATE < EFFECTIVE_TO), and FX rate conversions.
+-- - DQ Gate:           Cardinality & Reconciliation Gate: Ensures transaction count matches Silver source count (0 fan-out metric duplication).
+-- - Idempotency:       Deterministic materialization / MERGE INTO Gold tables matching on reporting period (TXN_DATE, CHANNEL, PAYMENT_TYPE).
+-- - Incremental/CDC:   Incremental reprocessing of affected daily windows triggered by Silver watermark updates.
+-- - Partition / Format: Partitioned / Clustered by TXN_DATE and CUSTOMER_SEGMENT. Materialized Views / Gold Tables.
+-- - Retry Behavior:    Automatic pipeline rollback and replay of affected reporting date partitions.
+-- - SLA / Latency:     Daily / Hourly Refresh: Gold layer available by 02:00 AM UTC daily for executive reporting.
+-- - Monitoring:        Automatic anomaly detection alerting on > 15% drop in authorization rate or > 0.01% total settlement currency variance.
+
+
+-- 3. ORCHESTRATION & DEPENDENCY DAG
+-- --------------------------------------------------------------------------------
+-- DAG: MEDALLION_PAYMENT_PROCESSING_PIPELINE
+
+--   [01:00 UTC Trigger]
+--           |
+--           v
+-- +-----------------------+
+-- | Task 1: Check Ingest  |
+-- | (Bronze Watermark)    |
+-- +-----------------------+
+--           |
+--           v
+-- +-----------------------+      +-----------------------+
+-- | Task 2: Build Silver  | ---> | Task 3: Quarantine    |
+-- | Payment Transactions  |      | Invalid Transactions  |
+-- +-----------------------+      +-----------------------+
+--           |
+--           v
+-- +-----------------------+      +-----------------------+
+-- | Task 4: Build Silver  |      | Task 5: Build Silver  |
+-- | Settlements & Events  |      | Chargebacks           |
+-- +-----------------------+      +-----------------------+
+--           |                               |
+--           +---------------+---------------+
+--                           |
+--                           v
+--         +-----------------------------------+
+--         | Task 6: Validate DQ Gates &       |
+--         | Reconciliation Controls (Task 8)  |
+--         +-----------------------------------+
+--                           |
+--                           v
+--         +-----------------------------------+
+--         | Task 7: Refresh Gold KPI &        |
+--         | Point-in-Time Risk Views (Tasks 4&6)|
+--         +-----------------------------------+
+--                           |
+--                           v
+--         +-----------------------------------+
+--         | Task 8: Publish Lineage Metadata  |
+--         | & Trigger Executive Alerts        |
+--         +-----------------------------------+
+-- ================================================================================

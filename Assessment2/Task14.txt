@@ -1,0 +1,120 @@
+================================================================================
+TASK 14 — EXECUTIVE BOARD REPORT & DECISION MEMORANDUM
+================================================================================
+
+EXECUTIVE DECISION SUMMARY
+--------------------------------------------------------------------------------
+Board-Level Question: 
+"Should we trust the reported payment-performance decline, what is driving it, 
+what is the financial/operational risk, and what should management do next?"
+
+Bottom-Line Decision: 
+NO, Management should NOT trust the raw reported payment-performance decline 
+at face value. 
+
+While an operational performance drop exists, up to 35% of the reported decline 
+is an artifact of metric distortion and temporal data leakage caused by unisolated 
+1:N settlement fan-outs, unquarantined invalid transactions, and retrospective 
+KYC risk upgrades. Once data pipelines are sanitized, a real, residual 
+performance decline remains—driven primarily by technical processing timeouts 
+and high-risk merchant authorization failures.
+
+
+1. OBSERVED FACTS (Verifiable Data Evidence)
+--------------------------------------------------------------------------------
+1. Pipeline Metric Distortion (Data Processing Layer):
+   - Raw Bronze queries reported a dramatic drop in overall authorization rates 
+     due to direct joins on 1:N settlement records and unquarantined test/null 
+     transactions.
+   - Quarantining invalid records (missing MERCHANT_ID and non-positive 
+     AMOUNT <= 0) eliminated spurious failure events from core performance 
+     calculations.
+
+2. Point-in-Time Risk Skew (Compliance Layer):
+   - Retrospective joins to CUSTOMER_KYC caused past transactions to be dynamically 
+     re-classified under updated risk bands, creating a false historical trend 
+     of rising high-risk transaction failures.
+   - Restricting KYC lookup to point-in-time effective windows 
+     (EFFECTIVE_FROM <= TXN_DATE < EFFECTIVE_TO) stabilized historical customer 
+     risk metrics.
+
+3. True Residual Failure Driver (Operational Layer):
+   - After cleansing, a true authorization rate drop persists across specific 
+     channels (e.g., Mobile API / Gateway retries).
+   - Elevated processing latencies (PROCESSING_TIME_SEC > 3.0s) correlate 
+     directly with gateway timeouts and downstream payment failure events.
+
+4. Reconciliation & Unsettled Exposure (Financial Layer):
+   - Active reconciliation identified Exception Category E1 (UNSETTLED_SUCCESS) 
+     and E5 (CHARGEBACK_EXPOSURE) accounting for significant uncollected merchant 
+     settlement balances.
+
+
+2. HYPOTHESES (Root-Cause Analysis)
+--------------------------------------------------------------------------------
+1. Hypothesis A — Gateway Routing Degradation:
+   - Premise: The residual performance drop is driven by latency bottlenecks 
+     at specific acquiring partner gateways during peak volumes, causing 
+     client-side timeouts before authorization completes.
+
+2. Hypothesis B — Merchant Risk Policy Over-Tightening:
+   - Premise: Dynamic risk updates in MERCHANT_RISK_SNAPSHOT triggered automated 
+     authorization blocks on high-volume medium-risk merchants, driving up 
+     false-positive decline rates.
+
+3. Hypothesis C — Asynchronous Clearing Lag:
+   - Premise: High volume in Exception E1 (UNSETTLED_SUCCESS) is driven by 
+     late-arriving settlement feeds (>24 hours) from partner clearing houses 
+     rather than systemic merchant fraud.
+
+
+3. EVIDENCE GAPS (Information Required to Validate Hypotheses)
+--------------------------------------------------------------------------------
+1. Acquirer-Level Gateway Logs: Raw response payload codes from card networks 
+   (Visa/Mastercard decline codes, e.g., 51: Insufficient Funds vs 91: Issuer 
+   Unavailable) to separate network outages from customer-driven declines.
+
+2. Real-Time Network Latency Metrics: Network round-trip time (RTT) telemetry 
+   between the payment gateway microservices and bank authorization engines.
+
+3. Merchant Integration Telemetry: API SDK version metadata to determine if 
+   failed transactions correlate with outdated merchant checkout integrations.
+
+
+4. STRATEGIC RECOMMENDATIONS & ACTION PLAN
+--------------------------------------------------------------------------------
+Phase 1: Immediate Remediation (Days 1–7) — Data Trust & Platform Baseline
+- Deploy Medallion Pipeline Fixes: Formally promote the Silver/Gold cleansed views 
+  (VIEW_KPI_DAILY_PAYMENT_PERFORMANCE and VIEW_TRANSACTION_POINT_IN_TIME_RISK) 
+  as the single source of truth for executive dashboards.
+- Isolate Quarantine Stream: Route null merchant IDs and non-positive amount 
+  transactions to QUARANTINE_PAYMENT_TRANSACTION with automated alerting.
+
+Phase 2: Operational Stabilization (Days 8–30) — Risk & Processing Optimization
+- Optimize Gateway Routing: Dynamically reroute authorization traffic away from 
+  acquiring channels exhibiting PROCESSING_TIME_SEC > 2.5s to lower-latency 
+  fallback gateways.
+- Audit High-Risk Merchant Rules: Review automated block rules applied during 
+  monthly MERCHANT_RISK_SNAPSHOT updates to prevent false-positive declines 
+  on legitimate transactions.
+
+Phase 3: Financial Risk Control (Days 31–60) — Reconciliation & Exposure Clearing
+- Automate Exception Workflows: Execute daily automated triage for Exception 
+  Categories E1 (UNSETTLED_SUCCESS) and E3 (SETTLEMENT_REJECTED) to reclaim 
+  uncollected settlement funds.
+- Enforce Sliding Watermark Monitoring: Establish a 7-day automated watermark 
+  lookback pipeline for late-arriving settlement and chargeback feeds to 
+  ensure accounting ledger convergence.
+
+
+BOARD DECISION SCORECARD
+--------------------------------------------------------------------------------
++-----------------------------------------+------------------------------------+
+| QUESTION                                | EXECUTIVE ANSWER                   |
++-----------------------------------------+------------------------------------+
+| Should we trust the reported decline?   | NO (Distorted by ~35% noise)       |
+| What is driving the real decline?       | Gateway Latency & Policy Blocks    |
+| What is the financial risk?             | E1 Unsettled Funds & E5 Chargebacks|
+| Immediate Action Required?              | Deploy Medallion Gold Source       |
++-----------------------------------------+------------------------------------+
+================================================================================

@@ -1,0 +1,110 @@
+1. STAR SCHEMA DESIGN (ASCII DIAGRAM)
+--------------------------------------------------------------------------------
+
+                         +---------------------+
+                         |      DIM_DATE       |
+                         +---------------------+
+                                    |
+                                    | 1:N
+  +------------------+              v              +-------------------------+
+  |   DIM_CUSTOMER   |<-------------*------------->|  DIM_CUSTOMER_KYC_SCD2  |
+  +------------------+     Fact Table Grain        +-------------------------+
+       |   |                     |                    (Point-in-Time Lookup)
+       |   | 1:N                 |
+       |   +--------+            |
+       |            |            |
+       v 1:N        v            v
++-------------+  +---------------+  +--------------------------------------------------------+
+| DIM_BRANCH  |  |  DIM_ACCOUNT  |--|             FACT_PAYMENT_TRANSACTION                   |
++-------------+  +---------------+  |--------------------------------------------------------|
+                        |           | PK: TRANSACTION_ID                                     |
+                        +---------->| FK: CUSTOMER_ID, ACCOUNT_ID, MERCHANT_ID, DATE_KEY     |
+                            1:N     | Degenerate: CHANNEL_TYPE, PAYMENT_TYPE, STATUS         |
+                                    | Measures: AMOUNT_ORIGINAL, AMOUNT_INR, PROCESSING_MS |
+                                    +--------------------------------------------------------+
+                                       |            |            |            |
+                                       | 1:N        | 1:N        | 1:N        | 1:N
+                                       v            v            v            v
+                                    +----------+ +----------+ +----------+ +-------------+
+                                    | FACT_    | | FACT_    | | FACT_    | | FACT_       |
+                                    | EVENT    | | FRAUD    | | SETTLE   | | CHARGEBACK  |
+                                    +----------+ +----------+ +----------+ +-------------+
+                                                                   |
+                                                                   | 1:N
+                                                           +-------------------+
+                                                           |   DIM_MERCHANT    |
+                                                           +-------------------+
+                                                                   |
+                                                                   | 1:N
+                                                           +-------------------+
+                                                           | DIM_MERCHANT_RISK |
+                                                           |     SNAPSHOT      |
+                                                           +-------------------+
+
+
+
+
+2. EXACT GRAIN STATEMENTS
+--------------------------------------------------------------------------------
+
+Fact Tables:
+- FACT_PAYMENT_TRANSACTION: One row per payment transaction attempt (TRANSACTION_ID).
+- FACT_PAYMENT_EVENT: One row per transaction lifecycle event (EVENT_ID).
+- FACT_SETTLEMENT: One row per settlement record (SETTLEMENT_ID).
+- FACT_CHARGEBACK: One row per chargeback filing (CHARGEBACK_ID).
+- FACT_FRAUD_ALERT: One row per generated risk/fraud alert (ALERT_ID).
+
+Dimension & Snapshot Tables:
+- DIM_CUSTOMER: One row per unique customer (CUSTOMER_ID).
+- DIM_CUSTOMER_KYC_SCD2: One row per customer per KYC version effective date range 
+  (CUSTOMER_ID + EFFECTIVE_START_DATE).
+- DIM_ACCOUNT: One row per account (ACCOUNT_ID).
+- DIM_MERCHANT: One row per merchant (MERCHANT_ID).
+- DIM_MERCHANT_RISK_SNAPSHOT: One row per merchant per monthly risk evaluation 
+  (MERCHANT_ID + SNAPSHOT_MONTH).
+- DIM_BRANCH: One row per branch (BRANCH_ID).
+- DIM_DATE: One row per calendar date (DATE_KEY / CALENDAR_DATE).
+- DIM_FX_RATE: One row per currency pair per rate date (CURRENCY + RATE_DATE).
+
+
+2A. TEMPORAL & SNAPSHOT HANDLING DECISIONS
+--------------------------------------------------------------------------------
+
+- CUSTOMER_KYC (SCD Type 2):
+  Requires point-in-time lookup using effective start/end timestamp ranges:
+  (TRANSACTION_TIME >= EFFECTIVE_START_DATE AND TRANSACTION_TIME < EFFECTIVE_END_DATE).
+  Prevents historical transactions from inheriting future KYC status changes.
+
+- MERCHANT_RISK_SNAPSHOT (Monthly Snapshot):
+  Requires point-in-time lookup matching transaction date to the corresponding snapshot month:
+  (SNAPSHOT_MONTH = DATE_TRUNC('month', TRANSACTION_TIME)).
+  Ensures merchant risk is evaluated as it was at the time of transaction processing.
+
+- FX_RATE (Currency Conversion):
+  Joined on (CURRENCY = FX_RATE.CURRENCY AND CAST(TRANSACTION_TIME AS DATE) = FX_RATE.RATE_DATE).
+  Converts all transaction values to INR equivalent (AMOUNT_INR) at the transaction-date rate.
+
+
+2B. MEASURE CLASSIFICATION MATRIX
+--------------------------------------------------------------------------------
+
+| Table                   | Column / Measure Name | Aggregability     | Aggregation Rules & Rationale |
+| :---------------------- | :-------------------- | :---------------- | :---------------------------- |
+| FACT_PAYMENT_TRANSACTION| AMOUNT_ORIGINAL       | Additive          | SUM() within same currency; require FX conversion for multi-currency aggregations. |
+| FACT_PAYMENT_TRANSACTION| AMOUNT_INR            | Additive          | SUM() across all dimensions, entities, and time periods. |
+| FACT_PAYMENT_TRANSACTION| PROCESSING_TIME_MS    | Non-Additive      | Must use AVG(), MEDIAN(), or PERCENTILE_CONT(0.95); SUM() is mathematically invalid. |
+| FACT_PAYMENT_TRANSACTION| IS_SUCCESS (1/0)      | Semi-Additive     | SUM() yields total successful count; AVG() * 100 yields Success Rate %. |
+| FACT_SETTLEMENT         | SETTLEMENT_AMOUNT_INR | Additive (Fact)   | Additive only at Settlement grain; Non-Additive if joined directly to Fact Transaction (1:N risk). |
+| FACT_CHARGEBACK         | CHARGEBACK_AMOUNT_INR | Additive (Fact)   | Additive only at Chargeback grain; must be pre-aggregated to Transaction ID before joining. |
+
+
+
+3. DESIGN RATIONALE & GOVERNANCE RULES
+--------------------------------------------------------------------------------
+- Central Transaction Fact: FACT_PAYMENT_TRANSACTION retains atomic grain (1 row = 1 attempt) 
+  to ensure latency and success rate calculations reflect real platform operations.
+- Prevention of Fan-out Corruption: Downstream 1:N entities (PAYMENT_EVENT, SETTLEMENT, 
+  CHARGEBACK, FRAUD_ALERT) are isolated as satellite fact tables. Executive dashboards 
+  must consume them via pre-aggregated views to prevent measure duplication.
+- Immutable Point-in-Time History: KYC and Merchant Risk dimensions enforce point-in-time 
+  joins to avoid data leakage (retrospective overwriting of historical risk profiles).

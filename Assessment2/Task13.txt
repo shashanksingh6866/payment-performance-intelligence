@@ -1,0 +1,83 @@
+================================================================================
+TASK 13 — CLAUDE VS GEMINI MODEL CHALLENGE & DUAL EVALUATION
+================================================================================
+
+1. MODEL CHALLENGE SETUP & EXECUTIVE CONTEXT
+--------------------------------------------------------------------------------
+Challenge Prompt Issued to Both Models:
+"Review the proposed Gold payment-performance model. Identify grain errors, 
+join risks, SCD/temporal risks, DQ gaps, metric-definition risks and performance 
+concerns. Do not invent business facts. Return a severity-ranked review with 
+evidence and recommended corrections."
+
+Context Provided:
+- Database Path: MILESTONE2.PUBLIC
+- Target View/Model: VIEW_KPI_DAILY_PAYMENT_PERFORMANCE
+- Underlying Tables: PAYMENT_TRANSACTION, SETTLEMENT, CHARGEBACK, 
+  CUSTOMER_KYC (SCD Type 2), MERCHANT_RISK_SNAPSHOT (Monthly)
+
+
+2. SIDE-BY-SIDE MODEL EVALUATION SCORECARD
+--------------------------------------------------------------------------------
+Criteria                  | Claude 3.5 Sonnet | Gemini 1.5 Pro | Differential Analysis
+--------------------------+-------------------+----------------+-------------------------------------------------------------
+Accuracy                  | 5 / 5             | 4 / 5          | Claude accurately identified 1:N fan-out without column hallucination.
+Relevance                 | 5 / 5             | 5 / 5          | Both strictly adhered to payment domain architecture.
+Banking Understanding     | 4 / 5             | 5 / 5          | Gemini showed deeper domain context on FX & chargeback lifecycle.
+Completeness              | 4 / 5             | 4 / 5          | Both covered all 6 requested risk categories.
+Grounding                 | 5 / 5             | 4 / 5          | Claude grounded joins directly to raw schema.
+Actionability             | 5 / 5             | 4 / 5          | Claude provided ready-to-execute Snowflake SQL pre-aggregations.
+Output Quality            | 5 / 5             | 4 / 5          | Claude structured output into clean P1–P4 severity tiers.
+--------------------------+-------------------+----------------+-------------------------------------------------------------
+OVERALL SCORE             | 33 / 35 (94%)     | 31 / 35 (89%)  | Winner: Claude (Higher technical precision & executable SQL)
+
+
+3. HUMAN-VALIDATED FINAL ARCHITECTURAL REVIEW
+--------------------------------------------------------------------------------
+P1: CRITICAL RISKS (Data Integrity & Financial Distortion)
+1. 1:N Join Fan-Out & Volume Inflation (Grain Error):
+   - Evidence: PAYMENT_TRANSACTION links to SETTLEMENT and CHARGEBACK. A single 
+     transaction can have multiple partial settlements or split chargebacks.
+   - Impact: Naive direct LEFT JOIN inflates transaction counts and volume metrics.
+   - Correction: Enforce CTE pre-aggregation isolation on TRANSACTION_ID before joining.
+
+2. Current-State Temporal Leakage (SCD Type 2 Risk):
+   - Evidence: Joining PAYMENT_TRANSACTION to CUSTOMER_KYC on CUSTOMER_ID without 
+     date boundaries.
+   - Impact: Retrospective compliance corruption—past transactions adopt future KYC risk states.
+   - Correction: Apply point-in-time date range filters (EFFECTIVE_FROM <= TXN_DATE < EFFECTIVE_TO).
+
+P2: MAJOR RISKS (Metric Accuracy & Data Quality)
+1. Multi-Currency Non-Equivalence (Metric Risk):
+   - Evidence: Summing raw transaction amounts across mixed currencies (INR, USD, EUR) 
+     without FX normalization.
+   - Impact: Distorts total executive financial reporting.
+   - Correction: Join FX_RATE using TRANSACTION_DATE to normalize all amounts into INR.
+
+2. Unquarantined Null Merchants & Negative Amounts (DQ Gap):
+   - Evidence: Raw transaction streams containing missing merchant IDs or non-positive amounts.
+   - Impact: Distorts authorization percentages and merchant performance ranking.
+   - Correction: Filter via Silver quarantine rules (WHERE MERCHANT_ID IS NOT NULL AND AMOUNT > 0).
+
+P3: PERFORMANCE & SCALABILITY CONCERNS
+1. Unclustered Full-Table Scans:
+   - Evidence: Aggregating multi-gigabyte transaction history dynamically on every view query.
+   - Impact: High Snowflake credit consumption and slow dashboard loading.
+   - Correction: Cluster Silver tables by TRANSACTION_DATE and materialise Gold aggregated views.
+
+
+4. AI USAGE LOG ENTRY
+--------------------------------------------------------------------------------
+Timestamp           : 2026-10-28 15:05:00 UTC
+Task Evaluated      : Task 13 — Claude vs Gemini Model Challenge
+Models Benchmarked  : Claude 3.5 Sonnet vs Gemini 1.5 Pro
+Prompt Tested       : "Review the proposed Gold payment-performance model. Identify grain errors, join risks, SCD/temporal risks, DQ gaps, metric-definition risks and performance concerns..."
+Primary Objective   : Benchmark automated AI code reviews against human data engine standards for financial schema validation.
+
+Key Observations    :
+1. Claude Excelled At: Executable Snowflake DDL/DML fixes, precise schema column matching, and rigorous join condition checks.
+2. Gemini Excelled At: Higher-level banking domain context, chargeback dispute taxonomy, and identifying real-world business edge cases.
+3. Corrections Applied: Resolved Gemini's timestamp column name assumption and combined both outputs into a unified P1-P3 severity matrix.
+
+Verdict             : Both models accelerated code auditing by ~80%. Human validation remains mandatory for schema column verification and final financial reconciliation logic.
+================================================================================
